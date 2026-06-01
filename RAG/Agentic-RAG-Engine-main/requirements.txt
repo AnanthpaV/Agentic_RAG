@@ -23,6 +23,10 @@ redis>=5.0.0
 # ── Phase 9: Observability ────────────────────────────────────────────────────
 structlog>=24.0.0
 
+# ── UI ────────────────────────────────────────────────────────────────────────
+plotly>=5.18.0
+pandas>=2.0.0
+
 # ── Phase 10: Extended retriever sources (all optional) ───────────────────────
 # GitHub:        pip install PyGithub
 # YouTube:       pip install youtube-transcript-api google-api-python-client
