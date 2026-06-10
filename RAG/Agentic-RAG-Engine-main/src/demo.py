@@ -346,6 +346,42 @@ section[data-testid="stSidebar"] [data-testid="stButton"] button:hover {{
 # ─────────────────────────────────────────────────────────────────────────────
 #  SESSION STATE
 # ─────────────────────────────────────────────────────────────────────────────
+def _load_docs_from_chroma(engine) -> list[dict]:
+    """
+    Read what is actually stored in ChromaDB and build the docs_meta list.
+    This ensures the Documents tab shows previously-indexed files even after
+    a Streamlit restart — ChromaDB persists to disk, session state does not.
+    """
+    try:
+        col = engine.nodes.vector_retriever._collection
+        if col is None:
+            return []
+
+        result = col.get(include=["metadatas"])
+        metadatas = result.get("metadatas") or []
+
+        # Group by source filename and count chunks
+        from collections import defaultdict
+        groups: dict[str, int] = defaultdict(int)
+        for meta in metadatas:
+            src = (meta or {}).get("source", "unknown")
+            groups[src] += 1
+
+        docs_meta = []
+        for src, chunk_count in groups.items():
+            ext = src.rsplit(".", 1)[-1].upper() if "." in src else "?"
+            docs_meta.append({
+                "name":   src,
+                "size":   "—",          # size not stored in ChromaDB metadata
+                "date":   "persisted",  # previously indexed
+                "chunks": chunk_count,
+                "type":   ext,
+            })
+        return docs_meta
+    except Exception:
+        return []
+
+
 def _init():
     if "engine" not in st.session_state:
         st.session_state.engine = AgenticRAGEngine()
@@ -358,7 +394,7 @@ def _init():
     if "active" not in st.session_state:
         st.session_state.active = None
     if "docs_meta" not in st.session_state:
-        st.session_state.docs_meta = []
+        st.session_state.docs_meta = _load_docs_from_chroma(st.session_state.engine)
     if "metrics" not in st.session_state:
         st.session_state.metrics = []
     if "last" not in st.session_state:
@@ -885,79 +921,168 @@ def _page_chat():
 # ─────────────────────────────────────────────────────────────────────────────
 def _page_documents():
     st.markdown("## 📁 Documents")
-    engine = st.session_state.engine
+    engine        = st.session_state.engine
+    sql_retriever = engine.nodes.sql_retriever
 
-    with st.expander("📤 Upload Documents", expanded=True):
-        uploads = st.file_uploader("Drop files here", accept_multiple_files=True,
-                                   type=["pdf","txt","md"], label_visibility="collapsed")
-        c1, c2 = st.columns(2)
-        chunk_sz  = c1.slider("Chunk size (chars)", 400, 2000, 1000, 100)
-        chunk_ov  = c2.slider("Overlap (chars)", 0, 400, 150, 50)
+    tab_docs, tab_sql = st.tabs(["📄 Vector Documents (PDF/TXT/MD)", "🗄️ SQL Data (CSV)"])
 
-        if st.button("📥 Index Selected Files", key="index_btn", type="primary", use_container_width=True):
-            if not uploads:
-                st.warning("Select at least one file above.")
-            else:
-                bar = st.progress(0, text="Starting…")
-                to_index, meta_list = [], []
-                n = len(uploads)
-                for i, f in enumerate(uploads):
-                    bar.progress((i + 0.3) / n, text=f"Extracting {f.name}…")
-                    text = extract_text(f.name, f.getvalue())
-                    if not text:
-                        continue
-                    chunks = chunk_text(text, chunk_size=chunk_sz, overlap=chunk_ov)
-                    for ch in chunks:
-                        to_index.append({"content": ch, "source": f.name, "metadata": {"source": f.name}})
-                    meta_list.append({"name": f.name,
-                                      "size": f"{len(f.getvalue())/1024:.1f} KB",
-                                      "date": _ts(), "chunks": len(chunks),
-                                      "type": f.name.rsplit(".",1)[-1].upper()})
-                    bar.progress((i + 0.8) / n, text=f"Chunked → {len(chunks)} chunks")
+    # ══════════════════════════════════════════════════════════════
+    #  TAB 1 — Vector Documents
+    # ══════════════════════════════════════════════════════════════
+    with tab_docs:
+        with st.expander("📤 Upload Documents", expanded=True):
+            uploads = st.file_uploader("Drop files here", accept_multiple_files=True,
+                                       type=["pdf","txt","md"], label_visibility="collapsed")
+            c1, c2 = st.columns(2)
+            chunk_sz = c1.slider("Chunk size (chars)", 400, 2000, 1000, 100)
+            chunk_ov = c2.slider("Overlap (chars)", 0, 400, 150, 50)
 
-                bar.progress(0.95, text="Embedding…")
-                engine.nodes.vector_retriever.add_documents(to_index)
-                bar.progress(1.0, text="Done!")
+            if st.button("📥 Index Selected Files", key="index_btn", type="primary", use_container_width=True):
+                if not uploads:
+                    st.warning("Select at least one file above.")
+                else:
+                    bar = st.progress(0, text="Starting…")
+                    to_index, meta_list = [], []
+                    n = len(uploads)
+                    for i, f in enumerate(uploads):
+                        bar.progress((i + 0.3) / n, text=f"Extracting {f.name}…")
+                        text = extract_text(f.name, f.getvalue())
+                        if not text:
+                            continue
+                        chunks = chunk_text(text, chunk_size=chunk_sz, overlap=chunk_ov)
+                        for ch in chunks:
+                            to_index.append({"content": ch, "source": f.name, "metadata": {"source": f.name}})
+                        meta_list.append({"name": f.name,
+                                          "size": f"{len(f.getvalue())/1024:.1f} KB",
+                                          "date": _ts(), "chunks": len(chunks),
+                                          "type": f.name.rsplit(".",1)[-1].upper()})
+                        bar.progress((i + 0.8) / n, text=f"Chunked → {len(chunks)} chunks")
+                    bar.progress(0.95, text="Embedding…")
+                    engine.nodes.vector_retriever.add_documents(to_index)
+                    bar.progress(1.0, text="Done!")
+                    for m in meta_list:
+                        st.session_state.docs_meta = [d for d in st.session_state.docs_meta if d["name"] != m["name"]]
+                        st.session_state.docs_meta.append(m)
+                    time.sleep(0.4)
+                    bar.empty()
+                    st.success(f"✅ Indexed {len(to_index)} chunks from {len(meta_list)} file(s)")
+                    # Re-sync from ChromaDB to catch any discrepancies
+                    st.session_state.docs_meta = _load_docs_from_chroma(engine)
 
-                for m in meta_list:
-                    st.session_state.docs_meta = [d for d in st.session_state.docs_meta if d["name"] != m["name"]]
-                    st.session_state.docs_meta.append(m)
+        docs = st.session_state.docs_meta
+        if docs:
+            total_chunks = sum(d.get("chunks", 0) for d in docs)
+            m1, m2, m3 = st.columns(3)
+            m1.metric("📄 Documents",  len(docs))
+            m2.metric("🔮 Chunks",     total_chunks)
+            m3.metric("📁 File Types", len({d["type"] for d in docs}))
+            st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+            search   = st.text_input("🔍 Search", placeholder="Filter by filename…", label_visibility="collapsed")
+            filtered = [d for d in docs if search.lower() in d["name"].lower()] if search else docs
+            for doc in filtered:
+                with st.expander(f"{_src_icon(doc['name'])} **{doc['name']}** · {doc['chunks']} chunks · {doc['size']}"):
+                    dc1, dc2, dc3 = st.columns([2, 2, 1])
+                    dc1.write(f"**Type:** `{doc['type']}`")
+                    dc2.write(f"**Added:** {doc['date']}")
+                    with dc3:
+                        if st.button("🗑 Remove", key=f"rm_{doc['name']}", type="secondary"):
+                            st.session_state.docs_meta = [d for d in st.session_state.docs_meta if d["name"] != doc["name"]]
+                            st.rerun()
+        else:
+            st.markdown("""
+            <div style="text-align:center;padding:3rem;opacity:0.3;">
+                <div style="font-size:2.5rem;">📭</div>
+                <div style="margin-top:0.5rem;font-size:0.88rem;">No documents indexed yet</div>
+            </div>
+            """, unsafe_allow_html=True)
 
-                time.sleep(0.4)
-                bar.empty()
-                st.success(f"✅ Indexed {len(to_index)} chunks from {len(meta_list)} file(s)")
-
-    # Stats
-    docs = st.session_state.docs_meta
-    if docs:
-        total_chunks = sum(d.get("chunks", 0) for d in docs)
-        m1, m2, m3 = st.columns(3)
-        m1.metric("📄 Documents",  len(docs))
-        m2.metric("🔮 Chunks",     total_chunks)
-        m3.metric("📁 File Types", len({d["type"] for d in docs}))
-        st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
-
-        search = st.text_input("🔍 Search", placeholder="Filter by filename…", label_visibility="collapsed")
-        filtered = [d for d in docs if search.lower() in d["name"].lower()] if search else docs
-
-        for doc in filtered:
-            icon = _src_icon(doc["name"])
-            with st.expander(f"{icon} **{doc['name']}** · {doc['chunks']} chunks · {doc['size']}"):
-                dc1, dc2, dc3 = st.columns([2, 2, 1])
-                dc1.write(f"**Type:** `{doc['type']}`")
-                dc2.write(f"**Added:** {doc['date']}")
-                with dc3:
-                    if st.button("🗑 Remove", key=f"rm_{doc['name']}", type="secondary"):
-                        st.session_state.docs_meta = [d for d in st.session_state.docs_meta if d["name"] != doc["name"]]
-                        st.success(f"Removed {doc['name']}")
-                        st.rerun()
-    else:
+    # ══════════════════════════════════════════════════════════════
+    #  TAB 2 — SQL / CSV Data
+    # ══════════════════════════════════════════════════════════════
+    with tab_sql:
         st.markdown("""
-        <div style="text-align:center;padding:3rem;opacity:0.3;">
-            <div style="font-size:2.5rem;">📭</div>
-            <div style="margin-top:0.5rem;font-size:0.88rem;">No documents indexed yet</div>
+        <div class="card-sm" style="margin-bottom:1rem;">
+            <strong>🗄️ How SQL retrieval works</strong><br>
+            <span style="font-size:0.82rem;opacity:0.65;">
+            Upload a CSV → it becomes a searchable SQLite table.
+            When you ask a question, the SQL retriever finds matching rows using
+            keyword overlap and returns them as context alongside your PDF and web results.
+            Best for structured data: sales figures, metrics, schedules, inventories.
+            </span>
         </div>
         """, unsafe_allow_html=True)
+
+        # ── Upload CSV ────────────────────────────────────────────
+        with st.expander("📤 Upload CSV File", expanded=True):
+            csv_file = st.file_uploader("Drop a CSV file here",
+                                        type=["csv"], key="csv_uploader",
+                                        label_visibility="collapsed")
+            table_name = st.text_input("Table name (used in queries)",
+                                       value=csv_file.name.rsplit(".", 1)[0].replace(" ", "_")
+                                             if csv_file else "my_data",
+                                       help="Use a descriptive name — the system includes it when scoring relevance.")
+
+            if st.button("📥 Import CSV to SQL", key="import_csv", type="primary", use_container_width=True):
+                if not csv_file:
+                    st.warning("Select a CSV file first.")
+                else:
+                    with st.spinner(f"Importing {csv_file.name} → table `{table_name}`…"):
+                        rows = sql_retriever.ingest_csv(csv_file.getvalue(), table_name)
+                    if rows > 0:
+                        st.success(f"✅ Imported **{rows} rows** into table `{table_name}`. Make sure **sql** is selected in Sources.")
+                    else:
+                        st.error("Import failed — check the CSV has a header row and is UTF-8 encoded.")
+
+        # ── Existing tables ───────────────────────────────────────
+        st.markdown("### Indexed SQL Tables")
+        tables = sql_retriever.list_tables()
+
+        if not tables:
+            st.markdown("""
+            <div style="text-align:center;padding:2rem;opacity:0.3;">
+                <div style="font-size:2rem;">🗄️</div>
+                <div style="font-size:0.85rem;margin-top:0.4rem;">No tables yet — upload a CSV above</div>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            for tbl in tables:
+                with st.expander(f"🗄️ **{tbl['table']}** · {tbl['rows']} rows · {len(tbl['columns'])} columns"):
+                    st.markdown(f"**Columns:** `{'` · `'.join(tbl['columns'])}`")
+                    # Preview
+                    try:
+                        import pandas as pd
+                        preview = pd.read_sql(
+                            f"SELECT * FROM [{tbl['table']}]",
+                            sql_retriever.conn
+                        )
+                        st.caption(f"{len(preview)} rows · {len(preview.columns)} columns")
+                        st.dataframe(preview, use_container_width=True, hide_index=True)
+                    except Exception as e:
+                        st.write(f"Preview unavailable: {e}")
+
+                    if st.button(f"🗑 Drop table `{tbl['table']}`",
+                                 key=f"drop_{tbl['table']}", type="secondary"):
+                        sql_retriever.drop_table(tbl["table"])
+                        st.success(f"Dropped table `{tbl['table']}`")
+                        st.rerun()
+
+        # ── Example questions ─────────────────────────────────────
+        st.markdown("### Example Questions for SQL Data")
+        st.markdown("""
+        Once your CSV is imported, try questions like:
+
+        | Your table contains | Example question |
+        |---------------------|-----------------|
+        Sales / revenue data | *"What were total sales in Q3?"*
+        Student records | *"Who scored highest in the exam?"*
+        Product inventory | *"Which products are low in stock?"*
+        HR / employee data | *"How many employees are in each department?"*
+        Survey responses | *"What was the average satisfaction rating?"*
+
+        > **Tip:** The SQL retriever scores rows by keyword overlap with your question.
+        > Use column names and table name as keywords for best results.
+        > Make sure **`sql`** is checked in **Retrieval Sources** (sidebar or Settings).
+        """)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

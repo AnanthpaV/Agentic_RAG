@@ -177,6 +177,10 @@ class AgenticRAGNodes:
             if source == "web":
                 return self.web_retriever.search(query, k=k)
             if source == "sql":
+                # Use LLM-powered NL→SQL when available; falls back to keyword search
+                nl_search = getattr(self.sql_retriever, "nl_search", None)
+                if nl_search:
+                    return nl_search(query, llm=self.llm, k=k)
                 return self.sql_retriever.search(query, k=k)
         except Exception:
             pass
